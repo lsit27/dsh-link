@@ -15,7 +15,10 @@
 
 const path = require('node:path');
 
-const { readConfig, readSecret, readRelay, parsePeers } = require('./lib/config.js');
+const {
+  readConfig, withStoredConfig, saveNetworkConfig, publicConfig,
+  readSecret, readRelay, parsePeers,
+} = require('./lib/config.js');
 const { loadOrCreate } = require('./lib/identity.js');
 const { createStore } = require('./lib/store.js');
 const { makeEnvelope, verifyEnvelope } = require('./lib/protocol.js');
@@ -27,6 +30,7 @@ const { createCollabManager } = require('./lib/collab.js');
 
 const PATH_INBOX = '/dsh-link/inbox';
 const PATH_STATUS = '/dsh-link/status';
+const PATH_CONFIG = '/dsh-link/config';
 
 // 模块级 disposer 集合：HMR / 重装时旧的 apply 可能在中途抛错而未走到 ctx.effect
 // 的清理回调，导致 webServer 路由残留。每次新 apply 先清一次，避免重复注册冲突。
@@ -41,11 +45,14 @@ function runGlobalDisposers() {
 
 function apply(ctx, rawConfig = {}) {
   runGlobalDisposers();
-  const cfg = readConfig(rawConfig);
-  const secret = readSecret(cfg);
-  const relayUrl = readRelay(cfg);
   const profileDir = process.env.DSH_PROFILE_DIR || process.cwd();
-  const dataDir = path.resolve(profileDir, cfg.dataDir);
+  // dataDir 先按默认/raw 解析（config.json 之后才会被读取）
+  const bootstrap = readConfig(rawConfig);
+  const dataDir = path.resolve(profileDir, bootstrap.dataDir);
+  // 合并 UI 保存的网络配置 + loader/patch 显式配置
+  let cfg = withStoredConfig(rawConfig, dataDir);
+  let secret = readSecret(cfg);
+  let relayUrl = readRelay(cfg);
   const localNode = loadOrCreate(dataDir, cfg.nodeName, cfg.group);
   const store = createStore(dataDir);
 
@@ -57,14 +64,20 @@ function apply(ctx, rawConfig = {}) {
   };
 
   // ---- 传输层：按模式选择，业务层通过 broadcast 统一发送 ----
-  const transports = [];
-  if ((cfg.mode === 'lan' || cfg.mode === 'both')) {
-    const peers = parsePeers(cfg);
-    if (peers.length) transports.push(createHttpTransport({ peers }));
+  let transports = [];
+
+  function rebuildTransports() {
+    const next = [];
+    if (cfg.mode === 'lan' || cfg.mode === 'both') {
+      const peers = parsePeers(cfg);
+      if (peers.length) next.push(createHttpTransport({ peers }));
+    }
+    if ((cfg.mode === 'relay' || cfg.mode === 'both') && relayUrl) {
+      next.push(createRelayTransport({ relayUrl }));
+    }
+    transports = next;
   }
-  if ((cfg.mode === 'relay' || cfg.mode === 'both') && relayUrl) {
-    transports.push(createRelayTransport({ relayUrl }));
-  }
+  rebuildTransports();
 
   function broadcast(envelope, to) {
     const env = { ...envelope, to: to || envelope.to || '*' };
@@ -177,18 +190,59 @@ function apply(ctx, rawConfig = {}) {
         json(res, 200, status());
       },
     }));
+
+    // 网络配置：GET 读取、POST 保存（UI 配置页使用）。密钥值永不经过此路由。
+    disposers.push(ctx.webServer.register({
+      kind: 'exact',
+      path: PATH_CONFIG,
+      async handler(req, res) {
+        try {
+          if (req.method === 'GET' || req.method === 'HEAD') {
+            json(res, 200, { ok: true, config: publicConfig(cfg, secret, relayUrl) });
+            return;
+          }
+          if (req.method === 'POST') {
+            const patch = await readBody(req);
+            const next = saveNetworkConfig(dataDir, patch);
+            applyNetworkConfig(next);
+            json(res, 200, { ok: true, config: publicConfig(cfg, secret, relayUrl) });
+            return;
+          }
+          res.writeHead(405, { Allow: 'GET, HEAD, POST' });
+          res.end();
+        } catch (err) {
+          json(res, 400, { ok: false, reason: 'bad-config', error: String(err && err.message || err) });
+        }
+      },
+    }));
   }
 
-  // ---- 心跳与超时扫描 ----
-  if (ctx.timer && typeof ctx.timer.interval === 'function') {
-    disposers.push(ctx.timer.interval(() => {
-      broadcast(makeEnvelope(secret, localNode.nodeId, cfg.group, 'heartbeat', {
-        nodeName: localNode.nodeName,
-      }), '*');
-      registry.sweep();
-      tasks.sweepTimeouts();
-    }, cfg.heartbeatMs));
+  /** 应用新配置：重建传输与心跳，使网络设置即时生效。 */
+  function applyNetworkConfig(next) {
+    cfg = next;
+    secret = readSecret(cfg);
+    relayUrl = readRelay(cfg);
+    localNode.nodeName = cfg.nodeName || localNode.nodeName;
+    rebuildTransports();
+    startHeartbeat();
+    log('info', `dsh-link config updated: mode=${cfg.mode} group=${cfg.group} peers=${cfg.peers || '(none)'}`);
   }
+
+  // ---- 心跳与超时扫描（heartbeatMs 可经 UI 热更新） ----
+  let heartbeatDisposer = null;
+  function startHeartbeat() {
+    if (heartbeatDisposer) { heartbeatDisposer(); heartbeatDisposer = null; }
+    if (ctx.timer && typeof ctx.timer.interval === 'function') {
+      heartbeatDisposer = ctx.timer.interval(() => {
+        broadcast(makeEnvelope(secret, localNode.nodeId, cfg.group, 'heartbeat', {
+          nodeName: localNode.nodeName,
+        }), '*');
+        registry.sweep();
+        tasks.sweepTimeouts();
+      }, cfg.heartbeatMs);
+    }
+  }
+  startHeartbeat();
 
   // 启动即广播 hello
   broadcast(makeEnvelope(secret, localNode.nodeId, cfg.group, 'hello', {
@@ -208,7 +262,10 @@ function apply(ctx, rawConfig = {}) {
       tasks: tasks.list().length,
       sessions: sessions.list().length,
       transports: transports.map((t) => ({ kind: t.kind, targets: t.targets.length })),
-      endpoints: ctx.webServer ? { inbox: PATH_INBOX, status: PATH_STATUS } : [],
+      config: publicConfig(cfg, secret, relayUrl),
+      endpoints: ctx.webServer
+        ? { inbox: PATH_INBOX, status: PATH_STATUS, config: PATH_CONFIG }
+        : [],
       timestamp: Date.now(),
     };
   }
@@ -226,7 +283,7 @@ function apply(ctx, rawConfig = {}) {
           action: {
             type: 'string',
             enum: [
-              'status', 'peers', 'send',
+              'status', 'peers', 'send', 'config_get', 'config_set',
               'task_create', 'task_list', 'task_get', 'task_claim', 'task_start', 'task_complete', 'task_report',
               'session_list', 'session_save', 'session_restore', 'session_handoff',
               'collab_list', 'collab_update', 'collab_progress', 'collab_conflicts', 'collab_audit',
@@ -252,6 +309,7 @@ function apply(ctx, rawConfig = {}) {
           baseVersion: { type: 'integer', description: 'collab_update 的基线版本（检测冲突）。' },
           percent: { type: 'integer', description: 'collab_progress 的进度百分比（0-100）。' },
           note: { type: 'string', description: 'collab_progress 的进度说明。' },
+          config: { type: 'object', description: 'config_set 的网络配置对象（nodeName/group/mode/peers/port/heartbeatMs/offlineTimeoutMs/taskTimeoutMs/allowRemote/secretEnv/relayEnv）。不含密钥值。' },
         },
       },
       output: {
@@ -262,6 +320,13 @@ function apply(ctx, rawConfig = {}) {
         switch (args.action) {
           case 'status': return status();
           case 'peers': return { peers: registry.listPeers() };
+          case 'config_get': return publicConfig(cfg, secret, relayUrl);
+          case 'config_set': {
+            if (!args.config || typeof args.config !== 'object') throw new Error('config_set 需要 config 对象');
+            const next = saveNetworkConfig(dataDir, args.config);
+            applyNetworkConfig(next);
+            return publicConfig(cfg, secret, relayUrl);
+          }
           case 'send': {
             const text = typeof args.text === 'string' ? args.text.trim() : '';
             if (!text) throw new Error('send 需要 text');
