@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH 互联协作",
+    "description": "让不同设备上的 DSH 组成逻辑组，相互通信、分配任务、保持会话并协同工作。消息使用环境变量注入的组共享密钥签名；通过 dsh_link 工具查看节点、收发消息、管理共享任务与会话快照、同步工作进度。需在每台设备的 DSH 上安装本插件并配置相同 group，密钥通过 DSH_LINK_SECRET 注入。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

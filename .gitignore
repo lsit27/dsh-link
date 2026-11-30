@@ -1,0 +1,11 @@
+node_modules/
+*.tmp
+*.log
+.DS_Store
+# 运行期生成的数据（实际写入 profile 目录，这里兜底忽略）
+identity.json
+tasks.json
+sessions.json
+collab.json
+collab-audit.json
+dsh-link/

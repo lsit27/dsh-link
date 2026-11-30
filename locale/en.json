@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH link",
+    "description": "Connect DSH instances across devices into one logical group: exchange signed messages, dispatch tasks, keep session snapshots and collaborate. Use the dsh_link tool to see peers, chat, manage shared tasks and sessions, and sync work progress. Install on every device with the same group; inject the shared secret via DSH_LINK_SECRET.",
+    "detail": "docs/DETAIL.md"
+  }
+}

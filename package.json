@@ -1,0 +1,25 @@
+{
+  "name": "@local/dsh-link",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cross-device DSH mesh: discovery, messaging, task dispatch, session continuity and collaboration.",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  }
+}
